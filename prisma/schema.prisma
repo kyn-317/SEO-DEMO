@@ -1,0 +1,114 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Destination {
+  id            String   @id @default(cuid())
+  name          String
+  country       String
+  city          String
+  descriptionEn String
+  descriptionKr String
+  descriptionJp String
+  imageUrl      String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  attractions Attraction[]
+  events      Event[]
+  transportations Transportation[]
+
+  @@index([name])
+  @@index([country, city])
+}
+
+model Attraction {
+  id            String   @id @default(cuid())
+  destinationId String
+  name          String
+  descriptionEn String
+  descriptionKr String
+  descriptionJp String
+  category      String   // e.g., "landmark", "museum", "park", "beach"
+  address       String?
+  openingHours  String?
+  price         Float?
+  imageUrl      String?
+  rating        Float?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  destination Destination @relation(fields: [destinationId], references: [id], onDelete: Cascade)
+
+  @@index([destinationId])
+  @@index([name])
+  @@index([category])
+}
+
+model Event {
+  id            String   @id @default(cuid())
+  destinationId String
+  name          String
+  descriptionEn String
+  descriptionKr String
+  descriptionJp String
+  startDate     DateTime
+  endDate       DateTime?
+  category      String   // e.g., "festival", "concert", "exhibition"
+  price         Float?
+  location      String?
+  imageUrl      String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  destination Destination @relation(fields: [destinationId], references: [id], onDelete: Cascade)
+
+  @@index([destinationId])
+  @@index([startDate])
+  @@index([category])
+}
+
+model Transportation {
+  id            String   @id @default(cuid())
+  destinationId String
+  departureId   String?
+  type          String   // e.g., "flight", "train", "bus", "car_rental"
+  from          String
+  to            String
+  price         Float
+  duration      Int?     // Duration in minutes
+  provider      String?  // e.g., "Korean Air", "KTX"
+  description   String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  destination Destination @relation(fields: [destinationId], references: [id], onDelete: Cascade)
+
+  @@index([destinationId])
+  @@index([departureId])
+  @@index([type])
+  @@index([from, to])
+}
+
+model Embedding {
+  id          String   @id @default(cuid())
+  contentId   String   // ID of the related content (destination, attraction, event, etc.)
+  contentType String   // "destination", "attraction", "event", "transportation"
+  content     String   // Full text content for embedding
+  embedding   String   // JSON string of embedding vector
+  metadata    String?  // JSON string of additional metadata
+  createdAt   DateTime @default(now())
+
+  @@unique([contentId, contentType])
+  @@index([contentType])
+  @@index([contentId, contentType])
+}
+

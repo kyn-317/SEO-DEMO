@@ -1,0 +1,15 @@
+---
+alwaysApply: true
+---
+
+The goal is to create a simple travel demo RAG app
+
+The cities are Seoul, Busan, Jeju, Tokyo, Osaka, Kyoto, Fukoka, and Hokkaido
+
+attraction table that stores attractions (landmarks), etc. of each city
+
+event table containing the events of each city (Cherry Festival, Fireworks, etc.)
+
+transfortation table has Mobility information between cities (airplane, bus, train, ship, rental car, etc.)
+
+I would like to organize a system that inputs information about the date and place, and when I receive my preferred event type, I would like to synthesize data to recommend cities, methods of movement, festivals, and attractions
