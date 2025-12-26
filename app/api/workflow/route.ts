@@ -1,10 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { runTravelWorkflow } from "@/services/workflow";
-import { parseNaturalLanguageQuery, isNaturalLanguage } from "@/services/nlp";
 import { searchCachedQuery, saveQueryCache } from "@/services/embedding";
 import { transformForLanguage, transformArrayForLanguage } from "@/lib/i18n";
 import type { WorkflowQuery, WorkflowResponse } from "@/types";
 import type { Language } from "@/contexts/LanguageContext";
+
+// Simple check if input is natural language (not structured JSON)
+function isNaturalLanguage(input: string): boolean {
+  try {
+    JSON.parse(input);
+    return false;
+  } catch {
+    return true;
+  }
+}
 
 export async function POST(request: NextRequest) {
   try {
@@ -39,15 +48,45 @@ export async function POST(request: NextRequest) {
         }
       }
       
-      // Step 2: Parse natural language query
-      query = await parseNaturalLanguageQuery(nlQuery);
+      // Step 2: Run workflow with natural language query (LLM will parse it)
+      console.log("[Workflow API] Running workflow with natural language query:", nlQuery);
+      const result = await runTravelWorkflow(nlQuery);
       
-      console.log("[Workflow API] Parsed query:", JSON.stringify(query, null, 2));
+      // Extract parsed query from result for caching
+      query = result.query;
       
-      // Check if parsing resulted in empty query
-      if (!query.date && !query.place && !query.preferredEventType && !query.departureCity) {
-        console.warn("Parsed query is empty, workflow may return no results");
+      // Check if result is empty and provide helpful message
+      if (result.total === 0 && naturalLanguageQuery) {
+        console.warn(`No results found for query: "${naturalLanguageQuery}". Parsed query:`, query);
       }
+
+      // Step 3: Transform descriptions based on language
+      const transformedResult = {
+        ...result,
+        recommendations: result.recommendations.map((rec) => ({
+          ...rec,
+          destination: transformForLanguage(rec.destination, language),
+          events: transformArrayForLanguage(rec.events, language),
+          attractions: transformArrayForLanguage(rec.attractions, language),
+          transportations: rec.transportations.map((t) => ({
+            ...t,
+            description: t.description || `${t.from} → ${t.to}`,
+          })),
+        })),
+      };
+
+      // Step 4: Cache the result if it was a natural language query and has valid results
+      if (naturalLanguageQuery && result.recommendations && result.recommendations.length > 0) {
+        await saveQueryCache(naturalLanguageQuery, query, result);
+        console.log("Query result cached");
+      } else if (naturalLanguageQuery && result.total === 0) {
+        console.log("Skipping cache save for empty results");
+      }
+
+      return NextResponse.json({
+        ...transformedResult,
+        cached: false,
+      }, { status: 200 });
     } else if (body.query && typeof body.query === "string") {
       // If query is a JSON string, parse it
       try {
@@ -64,7 +103,6 @@ export async function POST(request: NextRequest) {
         if (naturalLanguageQuery) {
           const cachedResult = await searchCachedQuery(naturalLanguageQuery);
           if (cachedResult) {
-            // Only use cache if it has valid recommendations
             const hasValidResults = cachedResult.result?.recommendations && 
                                     Array.isArray(cachedResult.result.recommendations) &&
                                     cachedResult.result.recommendations.length > 0;
@@ -80,12 +118,30 @@ export async function POST(request: NextRequest) {
             }
           }
         }
-        query = await parseNaturalLanguageQuery(body.query);
         
-        // Check if parsing resulted in empty query
-        if (!query.date && !query.place && !query.preferredEventType && !query.departureCity) {
-          console.warn("Parsed query is empty, workflow may return no results");
-        }
+        // Run workflow with natural language query
+        const result = await runTravelWorkflow(naturalLanguageQuery || body.query);
+        query = result.query;
+        
+        // Transform and return
+        const transformedResult = {
+          ...result,
+          recommendations: result.recommendations.map((rec) => ({
+            ...rec,
+            destination: transformForLanguage(rec.destination, language),
+            events: transformArrayForLanguage(rec.events, language),
+            attractions: transformArrayForLanguage(rec.attractions, language),
+            transportations: rec.transportations.map((t) => ({
+              ...t,
+              description: t.description || `${t.from} → ${t.to}`,
+            })),
+          })),
+        };
+        
+        return NextResponse.json({
+          ...transformedResult,
+          cached: false,
+        }, { status: 200 });
       }
     } else {
       // Structured query (existing format)
@@ -96,43 +152,29 @@ export async function POST(request: NextRequest) {
         preferredEventType,
         departureCity,
       };
-    }
-
-    // Step 3: Run workflow
-    const result = await runTravelWorkflow(query);
-    
-    // Check if result is empty and provide helpful message
-    if (result.total === 0 && naturalLanguageQuery) {
-      console.warn(`No results found for query: "${naturalLanguageQuery}". Parsed query:`, query);
-    }
-
-    // Step 4: Transform descriptions based on language
-    const transformedResult = {
-      ...result,
-      recommendations: result.recommendations.map((rec) => ({
-        ...rec,
-        destination: transformForLanguage(rec.destination, language),
-        events: transformArrayForLanguage(rec.events, language),
-        attractions: transformArrayForLanguage(rec.attractions, language),
-        transportations: rec.transportations.map((t) => ({
-          ...t,
-          description: t.description || `${t.from} → ${t.to}`,
+      
+      const result = await runTravelWorkflow(query);
+      
+      // Transform and return
+      const transformedResult = {
+        ...result,
+        recommendations: result.recommendations.map((rec) => ({
+          ...rec,
+          destination: transformForLanguage(rec.destination, language),
+          events: transformArrayForLanguage(rec.events, language),
+          attractions: transformArrayForLanguage(rec.attractions, language),
+          transportations: rec.transportations.map((t) => ({
+            ...t,
+            description: t.description || `${t.from} → ${t.to}`,
+          })),
         })),
-      })),
-    };
-
-    // Step 5: Cache the result if it was a natural language query and has valid results
-    if (naturalLanguageQuery && result.recommendations && result.recommendations.length > 0) {
-      await saveQueryCache(naturalLanguageQuery, query, result);
-      console.log("Query result cached");
-    } else if (naturalLanguageQuery && result.total === 0) {
-      console.log("Skipping cache save for empty results");
+      };
+      
+      return NextResponse.json({
+        ...transformedResult,
+        cached: false,
+      }, { status: 200 });
     }
-
-    return NextResponse.json({
-      ...transformedResult,
-      cached: false,
-    }, { status: 200 });
   } catch (error) {
     console.error("Workflow error:", error);
     return NextResponse.json(
@@ -174,8 +216,22 @@ export async function GET(request: NextRequest) {
         }
       }
       
-      // Step 2: Parse natural language query
-      query = await parseNaturalLanguageQuery(naturalLanguageQuery);
+      // Step 2: Run workflow with natural language query (LLM will parse it)
+      const result = await runTravelWorkflow(naturalLanguageQuery);
+      query = result.query;
+      
+      // Step 3: Cache the result if it was a natural language query and has valid results
+      if (naturalLanguageQuery && result.recommendations && result.recommendations.length > 0) {
+        await saveQueryCache(naturalLanguageQuery, query, result);
+        console.log("Query result cached");
+      } else if (naturalLanguageQuery && result.total === 0) {
+        console.log("Skipping cache save for empty results");
+      }
+
+      return NextResponse.json({
+        ...result,
+        cached: false,
+      }, { status: 200 });
     } else {
       // Structured query parameters
       const date = searchParams.get("date");
@@ -189,23 +245,14 @@ export async function GET(request: NextRequest) {
         preferredEventType: preferredEventType || undefined,
         departureCity: departureCity || undefined,
       };
+      
+      const result = await runTravelWorkflow(query);
+      
+      return NextResponse.json({
+        ...result,
+        cached: false,
+      }, { status: 200 });
     }
-
-    // Step 3: Run workflow
-    const result = await runTravelWorkflow(query);
-
-    // Step 4: Cache the result if it was a natural language query and has valid results
-    if (naturalLanguageQuery && result.recommendations && result.recommendations.length > 0) {
-      await saveQueryCache(naturalLanguageQuery, query, result);
-      console.log("Query result cached");
-    } else if (naturalLanguageQuery && result.total === 0) {
-      console.log("Skipping cache save for empty results");
-    }
-
-    return NextResponse.json({
-      ...result,
-      cached: false,
-    }, { status: 200 });
   } catch (error) {
     console.error("Workflow error:", error);
     return NextResponse.json(

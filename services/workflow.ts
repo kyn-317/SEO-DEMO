@@ -1,4 +1,8 @@
 import { StateGraph, END, START, Annotation } from "@langchain/langgraph";
+import { ChatOpenAI } from "@langchain/openai";
+import { ChatPromptTemplate } from "@langchain/core/prompts";
+import { StructuredOutputParser } from "langchain/output_parsers";
+import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { searchSimilarContent } from "./embedding";
 import type {
@@ -160,6 +164,10 @@ function generateDummyAttractions(destinationId: string): Attraction[] {
  * Define state schema using Annotation
  */
 const WorkflowStateAnnotation = Annotation.Root({
+  naturalLanguageQuery: Annotation<string>({
+    reducer: (x: string, y: string) => y || x,
+    default: () => "",
+  }),
   query: Annotation<WorkflowQuery>({
     reducer: (x: WorkflowQuery, y: WorkflowQuery) => y || x,
     default: () => ({} as WorkflowQuery),
@@ -303,11 +311,14 @@ async function queryEventsFromDB(
   destinationIds: string[]
 ): Promise<Event[]> {
   try {
-    if (destinationIds.length === 0) return [];
+    // If destinationIds is empty but we have date and event type,
+    // search all events (used when place is not specified)
+    const where: any = {};
     
-    const where: any = {
-      destinationId: { in: destinationIds },
-    };
+    // Only filter by destination if destinationIds are provided
+    if (destinationIds.length > 0) {
+      where.destinationId = { in: destinationIds };
+    }
     
     // Filter by event type (category)
     if (query.preferredEventType) {
@@ -506,12 +517,166 @@ async function queryTransportationsFromDB(
   }
 }
 
+// Initialize LLM for query parsing
+const llm = new ChatOpenAI({
+  modelName: "gpt-4o-mini",
+  temperature: 0,
+  openAIApiKey: process.env.OPENAI_API_KEY,
+});
+
+// Define schema for LLM output
+const QueryParsingSchema = z.object({
+  places: z.array(z.string()).optional().describe("List of destination cities or countries mentioned in the query. Examples: ['Tokyo', 'Osaka'], ['Japan'], ['Seoul', 'Busan']"),
+  date: z.string().optional().describe("Date or time period in ISO format (YYYY-MM-DD) or season format (season:month:year). Extract from natural language like '4월', 'April', '봄', 'spring'"),
+  eventTypes: z.array(z.string()).optional().describe("List of event types mentioned. Map to: 'cherry_blossom', 'fireworks', 'festival', 'concert', 'exhibition'"),
+  departureCity: z.string().optional().describe("Starting city for transportation"),
+  arrivalCity: z.string().optional().describe("Destination city for transportation (if different from places)"),
+});
+
+type ParsedQueryInfo = z.infer<typeof QueryParsingSchema>;
+
+// Create prompt for LLM query parsing
+const queryParsingPrompt = ChatPromptTemplate.fromMessages([
+  [
+    "system",
+    `You are a travel query parser. Extract structured information from natural language travel queries in Korean, English, or Japanese.
+
+Available cities:
+- South Korea: Seoul, Busan, Jeju
+- Japan: Tokyo, Osaka, Kyoto, Fukuoka, Hokkaido (Sapporo)
+
+Available countries:
+- South Korea, Korea, 한국, 韓国
+- Japan, 일본, 日本
+
+Event types mapping:
+- 벚꽃, 벚꽃축제, 사쿠라, 桜, 桜祭り, 花見, cherry blossom, sakura -> cherry_blossom
+- 불꽃놀이, 불꽃축제, 花火, fireworks -> fireworks
+- 축제, 페스티벌, 祭り, フェスティバル, festival -> festival
+- 콘서트, コンサート, concert -> concert
+- 전시회, 전시, 展覧会, 展示, exhibition -> exhibition
+
+Date extraction:
+- "4월", "April", "4月" -> "YYYY-04-01" (use current year or next year if month has passed)
+- "봄", "spring", "春" -> "season:3:YYYY" (spring: March-May)
+- "여름", "summer", "夏" -> "season:6:YYYY" (summer: June-August)
+- "가을", "autumn", "fall", "秋" -> "season:9:YYYY" (fall: September-November)
+- "겨울", "winter", "冬" -> "season:12:YYYY" (winter: December-February)
+
+IMPORTANT:
+- If a country is mentioned (e.g., "일본", "Japan") but no specific city, include the country name in places array
+- Extract all relevant information from the query
+- If transportation is mentioned, extract both departureCity and arrivalCity`,
+  ],
+  [
+    "human",
+    "Parse the following travel query and extract structured information:\n\n{query}",
+  ],
+]);
+
+const queryParser = StructuredOutputParser.fromZodSchema(QueryParsingSchema);
+
+/**
+ * Parse natural language query using LLM and extract information
+ */
+async function parseNaturalLanguageQueryWithLLM(
+  naturalLanguageQuery: string
+): Promise<Partial<WorkflowStateType>> {
+  try {
+    console.log(`[Workflow LLM] Parsing natural language query: "${naturalLanguageQuery}"`);
+    
+    const chain = queryParsingPrompt.pipe(llm).pipe(queryParser);
+    const parsed: ParsedQueryInfo = await chain.invoke({
+      query: naturalLanguageQuery,
+    });
+    
+    console.log(`[Workflow LLM] Parsed result:`, JSON.stringify(parsed, null, 2));
+    
+    // Convert parsed info to WorkflowQuery format
+    const query: WorkflowQuery = {};
+    
+    // Handle date
+    if (parsed.date) {
+      // Validate and adjust date
+      const serverDate = new Date();
+      const serverYear = serverDate.getFullYear();
+      const serverMonth = serverDate.getMonth() + 1;
+      const serverDay = serverDate.getDate();
+      
+      if (parsed.date.startsWith("season:")) {
+        query.date = parsed.date;
+      } else {
+        const date = new Date(parsed.date);
+        if (!isNaN(date.getTime())) {
+          const today = new Date(serverYear, serverMonth - 1, serverDay);
+          today.setHours(0, 0, 0, 0);
+          date.setHours(0, 0, 0, 0);
+          
+          if (date < today) {
+            const nextYear = date.getFullYear() + 1;
+            const month = String(date.getMonth() + 1).padStart(2, "0");
+            const day = String(date.getDate()).padStart(2, "0");
+            query.date = `${nextYear}-${month}-${day}`;
+          } else {
+            query.date = parsed.date;
+          }
+        }
+      }
+    }
+    
+    // Handle places - if country is mentioned, leave place empty to search all cities
+    if (parsed.places && parsed.places.length > 0) {
+      const countries = ["Japan", "일본", "日本", "South Korea", "Korea", "한국", "韓国"];
+      const isCountry = parsed.places.some(p => countries.includes(p));
+      
+      if (!isCountry) {
+        // If specific cities mentioned, use the first one (or could use all)
+        query.place = parsed.places[0];
+      }
+      // If country is mentioned, leave place empty to search all cities in that country
+    }
+    
+    // Handle event types
+    if (parsed.eventTypes && parsed.eventTypes.length > 0) {
+      query.preferredEventType = parsed.eventTypes[0]; // Use first event type
+    }
+    
+    // Handle transportation
+    if (parsed.departureCity) {
+      query.departureCity = parsed.departureCity;
+    }
+    if (parsed.arrivalCity && !query.place) {
+      query.place = parsed.arrivalCity;
+    }
+    
+    console.log(`[Workflow LLM] Converted to WorkflowQuery:`, JSON.stringify(query, null, 2));
+    
+    return {
+      naturalLanguageQuery,
+      query,
+    };
+  } catch (error) {
+    console.error("[Workflow LLM] Error parsing query:", error);
+    // Fallback: return empty query
+    return {
+      naturalLanguageQuery,
+      query: {} as WorkflowQuery,
+    };
+  }
+}
+
 /**
  * Parse and validate user query
  */
-function parseQuery(state: WorkflowStateType): Partial<WorkflowStateType> {
-  const { query } = state;
-  // Validate and adjust date if provided - always use server time
+async function parseQuery(state: WorkflowStateType): Promise<Partial<WorkflowStateType>> {
+  const { naturalLanguageQuery, query } = state;
+  
+  // If natural language query is provided, use LLM to parse it
+  if (naturalLanguageQuery && naturalLanguageQuery.trim()) {
+    return await parseNaturalLanguageQueryWithLLM(naturalLanguageQuery);
+  }
+  
+  // Otherwise, validate existing query
   if (query.date) {
     const date = new Date(query.date);
     if (isNaN(date.getTime())) {
@@ -647,13 +812,49 @@ async function filterEvents(state: WorkflowStateType): Promise<Partial<WorkflowS
   const useEmbeddings = await hasEmbeddings();
   
   let events: Event[] = [];
+  let updatedDestinations = destinations;
+  
+  // If no place is specified but date and event type are provided,
+  // find all matching events first, then get their destinations
+  // This ensures we find all cities with matching events (e.g., both Tokyo and Osaka for April cherry blossom)
+  let allMatchingEvents: Event[] = [];
+  if (!query.place && query.date && query.preferredEventType) {
+    console.log("[Workflow] No place specified, finding destinations from matching events");
+    
+    // Find all events matching the criteria (without destination filter)
+    allMatchingEvents = await queryEventsFromDB(query, []);
+    
+    if (allMatchingEvents.length > 0) {
+      // Get unique destination IDs from matching events
+      const eventDestinationIds = [...new Set(allMatchingEvents.map(e => e.destinationId))];
+      
+      // Fetch those destinations
+      const eventDestinations = await prisma.destination.findMany({
+        where: { id: { in: eventDestinationIds } },
+      });
+      
+      // Merge with existing destinations (avoid duplicates)
+      const existingIds = new Set(destinations.map(d => d.id));
+      const newDestinations = eventDestinations
+        .filter(d => !existingIds.has(d.id))
+        .map((d) => ({
+          ...d,
+          imageUrl: d.imageUrl ?? null,
+        })) as Destination[];
+      
+      updatedDestinations = [...destinations, ...newDestinations];
+      
+      console.log(`[Workflow] Found ${allMatchingEvents.length} matching events in ${eventDestinations.length} destinations`);
+      console.log(`[Workflow] Updated destinations: ${updatedDestinations.length} (added ${newDestinations.length} from events)`);
+    }
+  }
   
   // Filter destinations: if query.place is specified, only use destinations matching that place
   // This prevents showing events from departure city (e.g., Seoul) when destination is Tokyo
-  let targetDestinations = destinations;
+  let targetDestinations = updatedDestinations;
   if (query.place) {
     const placeLower = query.place.toLowerCase();
-    targetDestinations = destinations.filter(
+    targetDestinations = updatedDestinations.filter(
       (d) =>
         d.name.toLowerCase().includes(placeLower) ||
         d.city.toLowerCase().includes(placeLower) ||
@@ -662,11 +863,17 @@ async function filterEvents(state: WorkflowStateType): Promise<Partial<WorkflowS
     
     // If no matching destinations found, use all destinations (fallback)
     if (targetDestinations.length === 0) {
-      targetDestinations = destinations;
+      targetDestinations = updatedDestinations;
     }
   }
   
-  if (useEmbeddings && query.preferredEventType) {
+  // If we already found events from event-based search (when place is not specified), use them
+  if (allMatchingEvents.length > 0) {
+    // Filter by target destinations only (not departure city)
+    const destinationIds = targetDestinations.map((d) => d.id);
+    events = allMatchingEvents.filter((e) => destinationIds.includes(e.destinationId));
+    console.log(`[Workflow] Using ${events.length} events from event-based search (filtered by ${destinationIds.length} destinations)`);
+  } else if (useEmbeddings && query.preferredEventType) {
     try {
       // Use embedding-based search for events
       const searchQuery = buildSearchQuery(query);
@@ -810,6 +1017,11 @@ async function filterEvents(state: WorkflowStateType): Promise<Partial<WorkflowS
     // Query from DB directly
     const destinationIds = targetDestinations.map((d) => d.id);
     events = await queryEventsFromDB(query, destinationIds);
+  }
+
+  // Return events and updated destinations (if destinations were expanded from events)
+  if (updatedDestinations.length > destinations.length) {
+    return { events, destinations: updatedDestinations };
   }
 
   return { events };
@@ -974,14 +1186,19 @@ function createWorkflowGraph() {
 
 /**
  * Main workflow function
+ * Can accept either a structured WorkflowQuery or a natural language query string
  */
 export async function runTravelWorkflow(
-  query: WorkflowQuery
+  query: WorkflowQuery | string
 ): Promise<WorkflowResponse> {
   const workflow = createWorkflowGraph();
 
+  // Check if input is a natural language query (string) or structured query (object)
+  const isNaturalLanguage = typeof query === "string";
+  
   const initialState: Partial<WorkflowStateType> = {
-    query,
+    naturalLanguageQuery: isNaturalLanguage ? query : "",
+    query: isNaturalLanguage ? ({} as WorkflowQuery) : query,
     destinations: [],
     events: [],
     transportations: [],
@@ -994,7 +1211,7 @@ export async function runTravelWorkflow(
   return {
     recommendations: result.recommendations || [],
     total: result.recommendations?.length || 0,
-    query,
+    query: result.query || (isNaturalLanguage ? ({} as WorkflowQuery) : query),
   };
 }
 

@@ -25,18 +25,20 @@ const llm = new ChatOpenAI({
 const prompt = ChatPromptTemplate.fromMessages([
   [
     "system",
-    `You are a travel query parser. Extract structured information from natural language travel queries in Korean or English.
+    `You are a travel query parser. Extract structured information from natural language travel queries in Korean, English, or Japanese.
 
 Available cities:
 - South Korea: Seoul, Busan, Jeju
 - Japan: Tokyo, Osaka, Kyoto, Fukuoka, Hokkaido (Sapporo)
 
+IMPORTANT: If the query mentions a country name (e.g., "일본", "Japan", "한국", "South Korea") but no specific city, leave the place field empty. The system will search all cities in that country.
+
 Event types mapping:
-- 벚꽃, 벚꽃축제, 사쿠라, cherry blossom, sakura -> cherry_blossom
-- 불꽃놀이, 불꽃축제, fireworks -> fireworks
-- 축제, 페스티벌, festival -> festival
-- 콘서트, concert -> concert
-- 전시회, 전시, exhibition -> exhibition
+- 벚꽃, 벚꽃축제, 사쿠라, 桜, 桜祭り, 花見, cherry blossom, sakura -> cherry_blossom
+- 불꽃놀이, 불꽃축제, 花火, fireworks -> fireworks
+- 축제, 페스티벌, 祭り, フェスティバル, festival -> festival
+- 콘서트, コンサート, concert -> concert
+- 전시회, 전시, 展覧会, 展示, exhibition -> exhibition
 
 Transportation queries:
 - "서울에서 도쿄로", "Seoul to Tokyo" -> departureCity: "Seoul", place: "Tokyo"
@@ -44,21 +46,21 @@ Transportation queries:
 - If query mentions transportation between cities, extract both departureCity and place
 
 Date extraction:
-- "8월 28일", "August 28" -> "YYYY-08-28" (use current year or next year if date has passed)
-- "8월", "August" -> "YYYY-08-01"
+- "8월 28일", "August 28", "8月28日" -> "YYYY-08-28" (use current year or next year if date has passed)
+- "8월", "August", "8月" -> "YYYY-08-01"
 - Month to date conversion (use current year or next year if month has passed):
-  - 1월, January -> YYYY-01-01
-  - 2월, February -> YYYY-02-01
-  - 3월, March -> YYYY-03-01
-  - 4월, April -> YYYY-04-01
-  - 5월, May -> YYYY-05-01
-  - 6월, June -> YYYY-06-01
-  - 7월, July -> YYYY-07-01
-  - 8월, August -> YYYY-08-01
-  - 9월, September -> YYYY-09-01
-  - 10월, October -> YYYY-10-01
-  - 11월, November -> YYYY-11-01
-  - 12월, December -> YYYY-12-01
+  - 1월, 1月, January -> YYYY-01-01
+  - 2월, 2月, February -> YYYY-02-01
+  - 3월, 3月, March -> YYYY-03-01
+  - 4월, 4月, April -> YYYY-04-01
+  - 5월, 5月, May -> YYYY-05-01
+  - 6월, 6月, June -> YYYY-06-01
+  - 7월, 7月, July -> YYYY-07-01
+  - 8월, 8月, August -> YYYY-08-01
+  - 9월, 9月, September -> YYYY-09-01
+  - 10월, 10月, October -> YYYY-10-01
+  - 11월, 11月, November -> YYYY-11-01
+  - 12월, 12月, December -> YYYY-12-01
 
 Season extraction (IMPORTANT: use "season:month:year" format):
 - 봄, spring -> "season:3:YYYY" (spring: March-May, use current year or next year if March has passed)
@@ -73,6 +75,8 @@ Examples:
 - "tokyo summer festival" -> date: "season:6:2025", place: "Tokyo"
 - "seoul winter trip" -> date: "season:12:2025", place: "Seoul"
 - "osaka fall events" -> date: "season:9:2025", place: "Osaka"
+- "일본의 4월의 벚꽃축제" -> date: "YYYY-04-01", place: (empty - search all Japan cities), preferredEventType: "cherry_blossom"
+- "4月に桜祭りが開催される場所" -> date: "YYYY-04-01", place: (empty), preferredEventType: "cherry_blossom"
 
 If only month is mentioned, use the first day of that month in ISO format "YYYY-MM-01".
 If season is mentioned, use "season:month:year" format.
@@ -145,6 +149,8 @@ function parseWithPatternMatching(query: string): WorkflowQuery {
     const monthMap: Record<string, number> = {
       "1월": 1, "2월": 2, "3월": 3, "4월": 4, "5월": 5, "6월": 6,
       "7월": 7, "8월": 8, "9월": 9, "10월": 10, "11월": 11, "12월": 12,
+      "1月": 1, "2月": 2, "3月": 3, "4月": 4, "5月": 5, "6月": 6,
+      "7月": 7, "8月": 8, "9月": 9, "10月": 10, "11月": 11, "12月": 12,
       "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
       "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
     };
@@ -171,16 +177,32 @@ function parseWithPatternMatching(query: string): WorkflowQuery {
     }
   }
   
-  // Extract cities (Korean and English)
+  // Extract countries (if country is mentioned but no city, leave place empty)
+  const countries: Record<string, string> = {
+    "일본": "Japan", "japan": "Japan", "日本": "Japan",
+    "한국": "South Korea", "korea": "South Korea", "대한민국": "South Korea", "韓国": "South Korea",
+  };
+  
+  // Check if query mentions a country but no specific city
+  let countryMentioned = false;
+  for (const [key, value] of Object.entries(countries)) {
+    if (query.includes(key) || lowerQuery.includes(key.toLowerCase())) {
+      countryMentioned = true;
+      console.log(`[Pattern Matching] Country mentioned: ${value}, will leave place empty to search all cities`);
+      break;
+    }
+  }
+  
+  // Extract cities (Korean, English, and Japanese)
   const cities: Record<string, string> = {
     "서울": "Seoul", "seoul": "Seoul",
     "부산": "Busan", "busan": "Busan",
     "제주": "Jeju", "jeju": "Jeju",
-    "도쿄": "Tokyo", "tokyo": "Tokyo",
-    "오사카": "Osaka", "osaka": "Osaka",
-    "교토": "Kyoto", "kyoto": "Kyoto",
-    "후쿠오카": "Fukuoka", "fukuoka": "Fukuoka",
-    "홋카이도": "Hokkaido", "hokkaido": "Hokkaido", "삿포로": "Hokkaido", "sapporo": "Hokkaido",
+    "도쿄": "Tokyo", "tokyo": "Tokyo", "東京": "Tokyo",
+    "오사카": "Osaka", "osaka": "Osaka", "大阪": "Osaka",
+    "교토": "Kyoto", "kyoto": "Kyoto", "京都": "Kyoto",
+    "후쿠오카": "Fukuoka", "fukuoka": "Fukuoka", "福岡": "Fukuoka",
+    "홋카이도": "Hokkaido", "hokkaido": "Hokkaido", "삿포로": "Hokkaido", "sapporo": "Hokkaido", "北海道": "Hokkaido", "札幌": "Hokkaido",
   };
   
   // Find departure city and destination using pattern matching
@@ -258,7 +280,7 @@ function parseWithPatternMatching(query: string): WorkflowQuery {
   
   // If still no place found, try to find any city mentioned as destination
   // Look for cities mentioned after "에서" or "from"
-  if (!result.place) {
+  if (!result.place && !countryMentioned) {
     // Try to find "서울에서 도쿄" pattern more flexibly
     for (const [key, value] of Object.entries(cities)) {
       if (result.departureCity && result.departureCity !== value) {
@@ -285,14 +307,20 @@ function parseWithPatternMatching(query: string): WorkflowQuery {
     }
   }
   
+  // If country is mentioned but no specific city, leave place empty
+  if (countryMentioned && !result.place) {
+    console.log("[Pattern Matching] Country mentioned but no city, leaving place empty to search all cities in that country");
+  }
+  
   // Extract event type
   const eventPatterns: Record<string, string> = {
     "벚꽃": "cherry_blossom", "벚꽃축제": "cherry_blossom", "사쿠라": "cherry_blossom",
+    "桜": "cherry_blossom", "桜祭り": "cherry_blossom", "花見": "cherry_blossom", "さくら": "cherry_blossom",
     "cherry blossom": "cherry_blossom", "sakura": "cherry_blossom",
-    "불꽃놀이": "fireworks", "불꽃축제": "fireworks", "fireworks": "fireworks",
-    "축제": "festival", "페스티벌": "festival", "festival": "festival",
-    "콘서트": "concert", "concert": "concert",
-    "전시회": "exhibition", "전시": "exhibition", "exhibition": "exhibition",
+    "불꽃놀이": "fireworks", "불꽃축제": "fireworks", "花火": "fireworks", "fireworks": "fireworks",
+    "축제": "festival", "페스티벌": "festival", "祭り": "festival", "フェスティバル": "festival", "festival": "festival",
+    "콘서트": "concert", "コンサート": "concert", "concert": "concert",
+    "전시회": "exhibition", "전시": "exhibition", "展覧会": "exhibition", "展示": "exhibition", "exhibition": "exhibition",
   };
   
   for (const [key, value] of Object.entries(eventPatterns)) {
@@ -407,6 +435,8 @@ export async function parseNaturalLanguageQuery(
         const monthMap: Record<string, number> = {
           "1월": 1, "2월": 2, "3월": 3, "4월": 4, "5월": 5, "6월": 6,
           "7월": 7, "8월": 8, "9월": 9, "10월": 10, "11월": 11, "12월": 12,
+          "1月": 1, "2月": 2, "3月": 3, "4月": 4, "5月": 5, "6月": 6,
+          "7月": 7, "8月": 8, "9月": 9, "10月": 10, "11月": 11, "12月": 12,
           "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
           "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
         };
@@ -487,18 +517,28 @@ export async function parseNaturalLanguageQuery(
         "벚꽃": "cherry_blossom",
         "벚꽃축제": "cherry_blossom",
         "사쿠라": "cherry_blossom",
+        "桜": "cherry_blossom",
+        "桜祭り": "cherry_blossom",
+        "花見": "cherry_blossom",
+        "さくら": "cherry_blossom",
         "cherry blossom": "cherry_blossom",
         "sakura": "cherry_blossom",
         "불꽃놀이": "fireworks",
         "불꽃축제": "fireworks",
+        "花火": "fireworks",
         "fireworks": "fireworks",
         "축제": "festival",
         "페스티벌": "festival",
+        "祭り": "festival",
+        "フェスティバル": "festival",
         "festival": "festival",
         "콘서트": "concert",
+        "コンサート": "concert",
         "concert": "concert",
         "전시회": "exhibition",
         "전시": "exhibition",
+        "展覧会": "exhibition",
+        "展示": "exhibition",
         "exhibition": "exhibition",
       };
 
@@ -511,9 +551,27 @@ export async function parseNaturalLanguageQuery(
       }
     }
 
+    // Check if place is a country name (not a city) - if so, leave it empty to search all cities
+    const countries: Record<string, string> = {
+      "일본": "Japan", "japan": "Japan", "日本": "Japan",
+      "한국": "South Korea", "korea": "South Korea", "대한민국": "South Korea", "韓国": "South Korea",
+    };
+    
+    let finalPlace = result.place;
+    if (finalPlace) {
+      const placeLower = finalPlace.toLowerCase();
+      for (const [countryKey, countryValue] of Object.entries(countries)) {
+        if (placeLower === countryValue.toLowerCase() || placeLower === countryKey.toLowerCase()) {
+          console.log(`[NLP] Place "${finalPlace}" is a country, leaving empty to search all cities`);
+          finalPlace = undefined;
+          break;
+        }
+      }
+    }
+
     return {
       date: date || undefined,
-      place: result.place || undefined,
+      place: finalPlace || undefined,
       preferredEventType: preferredEventType || undefined,
       departureCity: result.departureCity || undefined,
     };
